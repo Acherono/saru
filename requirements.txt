@@ -1,0 +1,21 @@
+# Base & Numerics
+numpy>=1.24.0
+scipy>=1.10.0
+opencv-python>=4.8.0
+
+# Deep Learning & PyTorch
+torch>=2.1.0
+torchvision>=0.16.0
+
+# Local DUSt3R inference
+einops==0.8.2
+roma==1.6.1
+huggingface-hub>=0.22.0
+tqdm
+
+# Visualisierung & Web UI
+viser>=0.1.0
+
+# Datenverarbeitung & Utilities
+dataclasses; python_version < "3.7"
+pathlib
