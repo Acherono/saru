@@ -3,21 +3,92 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from drone3d.geometry import quaternion_to_rotation_matrix
 from drone3d.datasets import (
+    asl_quaternion_to_saru_wxyz,
+    EuRoCAmbiguousStereoGroup,
     EuRoCCameraCalibration,
     EuRoCCameraFrame,
+    EuRoCDuplicateImageRecord,
     EuRoCDerivedCameraPose,
     EuRoCGroundTruthPose,
+    EuRoCImageRecord,
     EuRoCIMUCalibration,
     EuRoCIMUSample,
     EuRoCIntegrityDiagnostics,
+    EuRoCMissingCameraCSV,
+    EuRoCOrphanImageRecord,
     EuRoCSequenceMetadata,
     EuRoCSensorExtrinsic,
+    EuRoCSourcePose,
+    EuRoCSourceRow,
+    EuRoCStereoFrameIssue,
     EuRoCStereoSync,
+    EuRoCStereoSyncResult,
     EuRoCTimestampMetadata,
     EuRoCTUMPose,
 )
 from scripts.dataset_loader import FrameSample
+
+
+def _skew(vector):
+    x, y, z = vector
+    return np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
+
+
+def _asl_rotation_matrix(quaternion_wxyz):
+    normalized = quaternion_wxyz / np.linalg.norm(quaternion_wxyz)
+    w = normalized[0]
+    vector = normalized[1:]
+    return (2.0 * w * w - 1.0) * np.eye(3) - 2.0 * w * _skew(vector) + 2.0 * np.outer(vector, vector)
+
+
+def _axis_quaternion(axis, angle_radians):
+    quaternion = np.zeros(4)
+    quaternion[0] = np.cos(angle_radians / 2.0)
+    quaternion[axis + 1] = np.sin(angle_radians / 2.0)
+    return quaternion
+
+
+def _hamilton_product(left, right):
+    left_w, left_x, left_y, left_z = left
+    right_w, right_x, right_y, right_z = right
+    return np.array([
+        left_w * right_w - left_x * right_x - left_y * right_y - left_z * right_z,
+        left_w * right_x + left_x * right_w + left_y * right_z - left_z * right_y,
+        left_w * right_y - left_x * right_z + left_y * right_w + left_z * right_x,
+        left_w * right_z + left_x * right_y - left_y * right_x + left_z * right_w,
+    ])
+
+
+def _axis_rotation_matrix(axis, angle_radians):
+    cosine = np.cos(angle_radians)
+    sine = np.sin(angle_radians)
+    if axis == 0:
+        return np.array([[1.0, 0.0, 0.0], [0.0, cosine, -sine], [0.0, sine, cosine]])
+    if axis == 1:
+        return np.array([[cosine, 0.0, sine], [0.0, 1.0, 0.0], [-sine, 0.0, cosine]])
+    return np.array([[cosine, -sine, 0.0], [sine, cosine, 0.0], [0.0, 0.0, 1.0]])
+
+
+def _asl_rotation_cases():
+    half_pi = np.pi / 4.0
+    compound_q = _hamilton_product(
+        _hamilton_product(_axis_quaternion(2, np.deg2rad(60.0)), _axis_quaternion(1, np.deg2rad(45.0))),
+        _axis_quaternion(0, np.deg2rad(30.0)),
+    )
+    compound_rotation = (
+        _axis_rotation_matrix(2, np.deg2rad(60.0))
+        @ _axis_rotation_matrix(1, np.deg2rad(45.0))
+        @ _axis_rotation_matrix(0, np.deg2rad(30.0))
+    )
+    return (
+        ("identity", np.array([1.0, 0.0, 0.0, 0.0]), np.eye(3)),
+        ("+90 X", np.array([np.cos(half_pi), -np.sin(half_pi), 0.0, 0.0]), _axis_rotation_matrix(0, np.pi / 2.0)),
+        ("+90 Y", np.array([np.cos(half_pi), 0.0, -np.sin(half_pi), 0.0]), _axis_rotation_matrix(1, np.pi / 2.0)),
+        ("+90 Z", np.array([np.cos(half_pi), 0.0, 0.0, -np.sin(half_pi)]), _axis_rotation_matrix(2, np.pi / 2.0)),
+        ("Rz60 @ Ry45 @ Rx30", compound_q * np.array([1.0, -1.0, -1.0, -1.0]), compound_rotation),
+    )
 
 
 def valid_timestamp():
@@ -272,8 +343,251 @@ def test_stereo_exact_match_and_unmatched_validation():
 
 
 def test_integrity_diagnostics_and_frame_sample_compatibility():
-    diagnostics = EuRoCIntegrityDiagnostics((1,), (2,), (3,), (4,), (5,), (6,))
-    assert diagnostics.invalid_rows == (3,)
+    first_image = EuRoCImageRecord("cam0", 1, "100", 100, "mav0/cam0/data/100.png")
+    second_image = EuRoCImageRecord("cam0", 2, "100", 100, "mav0/cam0/data/100.png")
+    diagnostics = EuRoCIntegrityDiagnostics(
+        duplicate_timestamps=(1,),
+        non_monotonic_rows=(2,),
+        invalid_rows=(EuRoCSourceRow("cam0", 3),),
+        missing_images=(first_image,),
+        unmatched_stereo=(),
+        malformed_values=(EuRoCSourceRow("cam1", 6),),
+        invalid_timestamp_rows=(EuRoCSourceRow("cam0", 3),),
+        missing_camera_csvs=(EuRoCMissingCameraCSV("cam1", "mav0/cam1/data.csv"),),
+        duplicate_image_records=(EuRoCDuplicateImageRecord("cam0", "mav0/cam0/data/100.png", (first_image, second_image)),),
+        orphan_image_records=(EuRoCOrphanImageRecord("cam1", "mav0/cam1/data/orphan.png"),),
+    )
+    assert diagnostics.invalid_rows == (EuRoCSourceRow("cam0", 3),)
+    assert diagnostics.missing_images == (first_image,)
+    assert diagnostics.duplicate_image_records[0].records == (first_image, second_image)
 
     sample = FrameSample(frame_id=1, image_path=Path("frame.jpg"))
     assert sample.frame_id == 1
+
+
+def test_stereo_sync_contract_preserves_frame_references_and_reasons():
+    calibration = valid_calibration()
+    cam0_frame = EuRoCCameraFrame(
+        "cam0", 1, valid_timestamp(), Path("sequence.zip"),
+        "mav0/cam0/data/1403636579763555584.png", None, 752, 480, calibration,
+    )
+    cam1_frame = EuRoCCameraFrame(
+        "cam1", 2, valid_timestamp(), Path("sequence.zip"),
+        "mav0/cam1/data/1403636579763555584.png", None, 752, 480,
+        valid_calibration("cam1"),
+    )
+    ambiguous_timestamp = EuRoCTimestampMetadata("200", 200, 3, "VALID")
+    ambiguous_cam0_frame = EuRoCCameraFrame(
+        "cam0", 3, ambiguous_timestamp, Path("sequence.zip"),
+        "mav0/cam0/data/200_a.png", None, 752, 480, calibration,
+    )
+    duplicate_timestamp = EuRoCTimestampMetadata("200", 200, 5, "VALID")
+    duplicate_cam0_frame = EuRoCCameraFrame(
+        "cam0", 5, duplicate_timestamp, Path("sequence.zip"),
+        "mav0/cam0/data/200_b.png", None, 752, 480, calibration,
+    )
+    ambiguous_cam1_frame = EuRoCCameraFrame(
+        "cam1", 4, EuRoCTimestampMetadata("200", 200, 4, "VALID"),
+        Path("sequence.zip"), "mav0/cam1/data/200.png", None, 752, 480,
+        valid_calibration("cam1"),
+    )
+    unmatched_timestamp = EuRoCTimestampMetadata("300", 300, 6, "VALID")
+    unmatched_frame = EuRoCCameraFrame(
+        "cam0", 6, unmatched_timestamp, Path("sequence.zip"),
+        "mav0/cam0/data/300.png", None, 752, 480, calibration,
+    )
+    matched = EuRoCStereoSync(
+        1, 2, valid_timestamp().parsed_ns, valid_timestamp().parsed_ns, 0,
+        "EXACT_MATCH", cam0_frame, cam1_frame,
+    )
+    ambiguous = EuRoCAmbiguousStereoGroup(200, (ambiguous_cam0_frame, duplicate_cam0_frame), (ambiguous_cam1_frame,))
+    unmatched = EuRoCStereoFrameIssue(unmatched_frame, "NO_EXACT_TIMESTAMP_MATCH")
+    result = EuRoCStereoSyncResult(
+        matched_pairs=(matched,),
+        unmatched_cam0=(unmatched,),
+        ambiguous_timestamp_groups=(ambiguous,),
+    )
+
+    assert result.matched_pairs[0].cam0_frame is cam0_frame
+    assert result.matched_pairs[0].cam1_frame is cam1_frame
+    assert [issue.reason for issue in result.unmatched_records].count("AMBIGUOUS_DUPLICATE_TIMESTAMP") == 3
+    assert unmatched in result.unmatched_records
+
+
+def test_asl_quaternion_adapter_matches_reference_rotation_matrices():
+    for case_name, source_quaternion, expected_rotation in _asl_rotation_cases():
+        converted = asl_quaternion_to_saru_wxyz(source_quaternion)
+        asl_rotation = _asl_rotation_matrix(source_quaternion)
+        saru_rotation = quaternion_to_rotation_matrix(converted, ordering="wxyz")
+
+        np.testing.assert_allclose(asl_rotation, expected_rotation, atol=1e-12, err_msg=case_name)
+        np.testing.assert_allclose(saru_rotation, expected_rotation, atol=1e-12, err_msg=case_name)
+        assert np.linalg.det(saru_rotation) == pytest.approx(1.0, abs=1e-12)
+        np.testing.assert_allclose(saru_rotation.T @ saru_rotation, np.eye(3), atol=1e-12)
+        assert not converted.flags.writeable
+
+
+def test_asl_quaternion_adapter_normalizes_and_preserves_source_values():
+    source_quaternion = 3.0 * np.array([np.sqrt(0.5), -np.sqrt(0.5), 0.0, 0.0])
+    original_source = source_quaternion.copy()
+
+    converted = asl_quaternion_to_saru_wxyz(source_quaternion)
+
+    np.testing.assert_array_equal(source_quaternion, original_source)
+    np.testing.assert_allclose(converted, [np.sqrt(0.5), np.sqrt(0.5), 0.0, 0.0], atol=1e-12)
+    assert not np.shares_memory(source_quaternion, converted)
+    source_quaternion[:] = 0.0
+    np.testing.assert_allclose(
+        quaternion_to_rotation_matrix(converted, ordering="wxyz"),
+        _asl_rotation_matrix(original_source),
+        atol=1e-12,
+    )
+
+
+def test_asl_quaternion_adapter_rejects_invalid_inputs():
+    for invalid_quaternion in (
+        np.zeros(3),
+        np.zeros(4),
+        np.array([1.0, np.nan, 0.0, 0.0]),
+        np.array([1.0, np.inf, 0.0, 0.0]),
+    ):
+        with pytest.raises(ValueError):
+            asl_quaternion_to_saru_wxyz(invalid_quaternion)
+
+
+def test_generic_hamilton_quaternion_convention_remains_unchanged():
+    quaternion = np.array([np.sqrt(0.5), np.sqrt(0.5), 0.0, 0.0])
+    expected_positive_x_rotation = np.array([
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0],
+        [0.0, 1.0, 0.0],
+    ])
+    np.testing.assert_allclose(
+        quaternion_to_rotation_matrix(quaternion, ordering="wxyz"),
+        expected_positive_x_rotation,
+        atol=1e-12,
+    )
+
+
+def test_source_pose_preserves_raw_quaternion_and_unresolved_frames():
+    raw_quaternion = 2.5 * np.array([np.sqrt(0.5), -np.sqrt(0.5), 0.0, 0.0])
+    converted_quaternion = asl_quaternion_to_saru_wxyz(raw_quaternion)
+    source_position = np.array([1.25, -2.5, 0.75])
+    pose = EuRoCSourcePose(
+        timestamp=EuRoCTimestampMetadata(
+            "1403636579763555584", 1403636579763555584, 9, "VALID",
+        ),
+        source_index=9,
+        source_stream="state_groundtruth_estimate0",
+        reference_frame="R",
+        source_frame="S",
+        position_source_in_reference_m=source_position,
+        raw_quaternion_source_to_reference_asl_wxyz=raw_quaternion,
+        quaternion_source_to_reference_saru_wxyz=converted_quaternion,
+        status="VALID",
+    )
+
+    raw_quaternion[:] = 0.0
+    source_position[:] = 0.0
+    np.testing.assert_allclose(
+        pose.raw_quaternion_source_to_reference_asl_wxyz,
+        2.5 * np.array([np.sqrt(0.5), -np.sqrt(0.5), 0.0, 0.0]),
+    )
+    np.testing.assert_allclose(pose.position_source_in_reference_m, [1.25, -2.5, 0.75])
+    np.testing.assert_allclose(
+        quaternion_to_rotation_matrix(pose.quaternion_source_to_reference_saru_wxyz, ordering="wxyz"),
+        _asl_rotation_matrix(pose.raw_quaternion_source_to_reference_asl_wxyz),
+        atol=1e-12,
+    )
+    assert pose.physical_source_frame_identity == "UNRESOLVED"
+    assert pose.body_frame_relationship == "UNRESOLVED"
+    assert pose.source_stream == "state_groundtruth_estimate0"
+    assert pose.source_index == 9
+    assert not np.shares_memory(pose.position_source_in_reference_m, source_position)
+    assert not np.shares_memory(pose.raw_quaternion_source_to_reference_asl_wxyz, raw_quaternion)
+    assert not pose.position_source_in_reference_m.flags.writeable
+    assert not pose.raw_quaternion_source_to_reference_asl_wxyz.flags.writeable
+    assert not pose.quaternion_source_to_reference_saru_wxyz.flags.writeable
+    assert not hasattr(pose, "pose_RB")
+    assert not hasattr(pose, "pose_RC")
+
+
+def test_source_pose_timestamp_and_source_row_must_agree():
+    with pytest.raises(ValueError, match="timestamp.source_row"):
+        EuRoCSourcePose(
+            timestamp=valid_timestamp(),
+            source_index=9,
+            source_stream="state_groundtruth_estimate0",
+            reference_frame="R",
+            source_frame="S",
+            position_source_in_reference_m=np.zeros(3),
+            raw_quaternion_source_to_reference_asl_wxyz=np.array([1.0, 0.0, 0.0, 0.0]),
+            quaternion_source_to_reference_saru_wxyz=np.array([1.0, 0.0, 0.0, 0.0]),
+            status="VALID",
+        )
+
+
+def test_source_pose_readonly_arrays_can_be_explicitly_made_writeable():
+    raw_quaternion = np.array([1.0, 0.0, 0.0, 0.0])
+    pose = EuRoCSourcePose(
+        timestamp=valid_timestamp(),
+        source_index=1,
+        source_stream="state_groundtruth_estimate0",
+        reference_frame="R",
+        source_frame="S",
+        position_source_in_reference_m=np.array([1.0, 2.0, 3.0]),
+        raw_quaternion_source_to_reference_asl_wxyz=raw_quaternion,
+        quaternion_source_to_reference_saru_wxyz=asl_quaternion_to_saru_wxyz(raw_quaternion),
+        status="VALID",
+    )
+
+    for array in (
+        pose.position_source_in_reference_m,
+        pose.raw_quaternion_source_to_reference_asl_wxyz,
+        pose.quaternion_source_to_reference_saru_wxyz,
+    ):
+        assert not array.flags.writeable
+        array.setflags(write=True)
+        array[0] += 1.0
+        assert array.flags.writeable
+
+
+def test_source_pose_rejects_invalid_quaternions_and_inconsistent_conversion():
+    def create_pose(raw_quaternion, converted_quaternion, *, status="VALID"):
+        return EuRoCSourcePose(
+            timestamp=valid_timestamp(),
+            source_index=1,
+            source_stream="state_groundtruth_estimate0",
+            reference_frame="R",
+            source_frame="S",
+            position_source_in_reference_m=np.array([1.0, 2.0, 3.0]),
+            raw_quaternion_source_to_reference_asl_wxyz=raw_quaternion,
+            quaternion_source_to_reference_saru_wxyz=converted_quaternion,
+            status=status,
+        )
+
+    for invalid_quaternion in (
+        np.zeros(3),
+        np.zeros(4),
+        np.array([1.0, np.nan, 0.0, 0.0]),
+        np.array([1.0, np.inf, 0.0, 0.0]),
+    ):
+        with pytest.raises(ValueError):
+            create_pose(invalid_quaternion, asl_quaternion_to_saru_wxyz(np.array([1.0, 0.0, 0.0, 0.0])))
+
+    raw = np.array([1.0, 0.0, 0.0, 0.0])
+    with pytest.raises(ValueError, match="inconsistent"):
+        create_pose(raw, np.array([0.0, 1.0, 0.0, 0.0]))
+    with pytest.raises(ValueError, match="UNRESOLVED"):
+        EuRoCSourcePose(
+            timestamp=valid_timestamp(),
+            source_index=1,
+            source_stream="state_groundtruth_estimate0",
+            reference_frame="R",
+            source_frame="S",
+            position_source_in_reference_m=np.zeros(3),
+            raw_quaternion_source_to_reference_asl_wxyz=raw,
+            quaternion_source_to_reference_saru_wxyz=asl_quaternion_to_saru_wxyz(raw),
+            status="VALID",
+            body_frame_relationship="IDENTICAL",
+        )
